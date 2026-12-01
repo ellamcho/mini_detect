@@ -108,6 +108,11 @@ class Session(QObject):
         self.cells = []        # every loaded Cell, across all session folders
         self.skipped = {}      # {session folder: [cell names left out as duplicates]}
         self.parameters = {}   # {cell name: [param set, ...]}
+        # Which sweeps of a cell folder to analyse, where that is not all of them:
+        # {cell folder: {"skip": [file names], "split": {label: [file names]}}}.
+        # "split" sets sweeps apart as a separate recording, named cell_label.
+        self.choices = {}
+        self._partial = set()  # session folders of which only some cells were added
         # Name cells sessionfolder-cellfolder (EC123-1) rather than cellfolder alone.
         self.name_with_folder = True
         self._rename_after_restore = False
@@ -130,6 +135,7 @@ class Session(QObject):
         if data is None:
             return []
         self.parameters = analysis.normalize_parameters(data.get("parameters"))
+        self.choices = _clean_choices(data.get("sweeps"))
         if "name_with_folder" in data:
             self.name_with_folder = bool(data["name_with_folder"])
         else:
@@ -149,11 +155,12 @@ class Session(QObject):
     def set_name_with_folder(self, on: bool) -> None:
         """Switch between naming cells sessionfolder-cellfolder and cellfolder
         alone. Saved parameters of the open cells are renamed to match."""
-        before = {cell.path: cell.name for cell in self.cells}
+        before = {cell.key: cell.name for cell in self.cells}
         self.name_with_folder = bool(on)
-        self.cells, self.skipped = det.merge_sessions(self.sessions, self.name_with_folder)
+        self.cells, self.skipped = det.merge_sessions(self._recordings(),
+                                                      self.name_with_folder)
         for cell in self.cells:
-            old = before.get(cell.path)
+            old = before.get(cell.key)
             if old in self.parameters and cell.name not in self.parameters:
                 self.parameters[cell.name] = self.parameters.pop(old)
         self._write_autosave()
@@ -169,21 +176,34 @@ class Session(QObject):
         if not names or names.intersection(cell.name for cell in self.cells):
             return False
         other = not self.name_with_folder
-        if not names.intersection(det.cell_name(cell.folder, cell.path, other)
+        if not names.intersection(det.cell_name(cell.folder, cell.path, other, cell.label)
                                   for cell in self.cells):
             return False
         self.set_name_with_folder(other)
         return True
 
-    def add_sessions(self, found, missing=()) -> list:
+    def add_sessions(self, found, missing=(), partial=()) -> list:
         """Add scanned session folders, as [(folder, cells)]; a folder that is
-        already open is refreshed. Returns the folders that are new."""
+        already open is refreshed. `partial` names the folders in `found` whose
+        cells were added one by one, not as the whole folder: those cells join
+        the ones already open from that folder. Returns the folders that are new."""
         known = dict(self.sessions)
-        added = [folder for folder, _ in found if folder not in known]
-        known.update(found)
+        added = list(dict.fromkeys(folder for folder, _ in found if folder not in known))
+        for folder, cells in found:
+            if folder not in partial:
+                known[folder] = cells
+                self._partial.discard(folder)
+            elif folder not in known or folder in self._partial:
+                merged = {cell.path: cell for cell in known.get(folder, [])}
+                merged.update((cell.path, cell) for cell in cells)
+                known[folder] = sorted(merged.values(),
+                                       key=lambda cell: det.natural_key(cell.name))
+                self._partial.add(folder)
+            # else: the whole folder is open already, and this cell with it
         self.sessions = list(known.items())
+        opened = set(known).union(cell.path for cells in known.values() for cell in cells)
         self.missing = [f for f in dict.fromkeys([*self.missing, *missing])
-                        if f not in known]
+                        if f not in opened]
         adopted = any([self._adopt_old_autosave(folder) for folder in added])
         self._folders_changed()
         if adopted:
@@ -194,12 +214,52 @@ class Session(QObject):
         """Take a session folder off the list. Saved parameters are kept."""
         self.sessions = [(f, cells) for f, cells in self.sessions if f != folder]
         self.missing = [f for f in self.missing if f != folder]
+        self._partial.discard(folder)
         self._folders_changed()
 
     def _folders_changed(self):
-        self.cells, self.skipped = det.merge_sessions(self.sessions, self.name_with_folder)
+        self.cells, self.skipped = det.merge_sessions(self._recordings(),
+                                                      self.name_with_folder)
         self._write_autosave()
         self.cells_changed.emit()
+
+    # -- which sweeps of a cell folder are analysed
+
+    def choice(self, cell_folder: str) -> tuple:
+        """(file names left out, {label: file names set apart}) for a cell folder."""
+        entry = self.choices.get(cell_folder, {})
+        return set(entry.get("skip", [])), {label: list(names) for label, names
+                                            in entry.get("split", {}).items()}
+
+    def set_choice(self, cell_folder: str, skip, split) -> None:
+        """Leave the sweeps named in `skip` out of a cell folder's analysis, and set
+        those in `split` ({label: file names}) apart as separate recordings."""
+        split = {label: sorted(names, key=det.natural_key)
+                 for label, names in split.items() if label and names}
+        skip = sorted(set(skip), key=det.natural_key)
+        if skip or split:
+            self.choices[cell_folder] = {"skip": skip, "split": split}
+        else:
+            self.choices.pop(cell_folder, None)
+        self._folders_changed()
+
+    def _recordings(self) -> list:
+        """The open session folders with the sweep choices applied: a cell with
+        sweeps set apart is followed by one more cell for each such recording."""
+        out = []
+        for folder, cells in self.sessions:
+            expanded = []
+            for cell in cells:
+                skip, split = self.choice(cell.path)
+                apart = {name for names in split.values() for name in names}
+                not_used = frozenset(skip | apart)
+                expanded.append(cell._replace(
+                    n_sweeps=max(cell.n_sweeps - len(not_used), 0), skip=not_used))
+                for label, names in split.items():
+                    expanded.append(cell._replace(
+                        n_sweeps=len(names), label=label, only=tuple(names)))
+            out.append((folder, expanded))
+        return out
 
     def n_tuned(self) -> int:
         return sum(1 for cell in self.cells if self.parameters.get(cell.name))
@@ -249,9 +309,16 @@ class Session(QObject):
         return data if isinstance(data, dict) else None
 
     def _write_autosave(self):
-        data = {"folders": self.folders + self.missing,
+        # A session folder is remembered by its own path, or, when only some of
+        # its cells were added, by theirs.
+        opened = []
+        for folder, cells in self.sessions:
+            opened.extend([cell.path for cell in cells] if folder in self._partial
+                          else [folder])
+        data = {"folders": opened + self.missing,
                 "name_with_folder": self.name_with_folder,
-                "parameters": self.parameters}
+                "parameters": self.parameters,
+                "sweeps": self.choices}
         try:
             path = self._autosave_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -278,3 +345,23 @@ class Session(QObject):
         new = {cell: sets for cell, sets in renamed.items() if cell not in self.parameters}
         self.parameters.update(new)
         return bool(new)
+
+
+def _clean_choices(raw) -> dict:
+    """The sweep choices from an autosave file, dropping anything malformed."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for folder, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        skip = [n for n in entry.get("skip") or [] if isinstance(n, str)]
+        split = {}
+        if isinstance(entry.get("split"), dict):
+            for label, names in entry["split"].items():
+                names = [n for n in names or [] if isinstance(n, str)]
+                if label and names:
+                    split[str(label)] = names
+        if skip or split:
+            out[str(folder)] = {"skip": skip, "split": split}
+    return out

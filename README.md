@@ -58,7 +58,15 @@ If `mini-detect` is not found, `python -m mini_detect` does the same thing.
            1/    AD0_1.mat  AD0_2.mat  ...
    ```
 
-   You can open several session folders at once.
+   You can open several session folders at once, or a single cell folder on
+   its own.
+
+   **Raw data folders work as they are.** You do not have to copy the sweeps
+   you want into a new folder: add the raw folder and tick the sweeps to use in
+   the app (step 2 below). Only files named like `AD0_12.mat` are treated as
+   sweeps, so the averages, notes and other `.mat` files ScanImage saves next to
+   them are ignored. (In a folder with no files named that way, every `.mat`
+   file is a sweep.)
 
    **Cell names.** A cell is named after its session folder and its own folder,
    joined with a hyphen: the cells above are `EC123-1`, `EC123-1b` and `EC124-1`.
@@ -86,15 +94,43 @@ If `mini-detect` is not found, `python -m mini_detect` does the same thing.
 
 **1. Add your folders.** Click **Add folder…** and choose a session folder. To
 open several at once, choose the folder that contains them (`my_experiment`
-above), or drag the session folders onto the window. Click **Add folder…** again
-to add folders that live somewhere else. Each session folder appears in the list
-on the left with its cells below it. **Remove folder** takes the selected one
-off the list without deleting anything.
+above), or drag the session folders onto the window. To add one cell only,
+choose its own folder, the one with the `.mat` files in it (`EC123/1` above).
+Click **Add folder…** again to add folders that live somewhere else. Each
+session folder appears in the list on the left with its cells below it.
+**Remove folder** takes the selected one off the list without deleting anything.
 
-**2. Tune.** Click a cell. The app shows a few
+**2. Choose sweeps** (optional). Every sweep in a cell folder is analysed unless
+you say otherwise on the **Choose sweeps** tab. Click a cell to list its sweeps
+with the time each was recorded, its epoch, length, series resistance and
+holding current. Click a sweep to see its trace below the list.
+
+- Untick the sweeps to leave out. To change many at once, highlight them
+  (shift-click or drag) and use **Tick highlighted** / **Untick highlighted**.
+- Click a column's heading to sort by it, for example by length to bring the
+  sweeps of another protocol together, or by Rs.
+- **Move highlighted to → A new separate recording…** sets sweeps apart as a
+  second recording of the same cell, such as the sweeps recorded with a drug
+  on. You give it a label, and it is named after the cell with the label added:
+  `EC123-1_picro`. It appears as its own row in the cell list, gets its own
+  parameters and its own line in the results, and **Before and after** plots
+  pair it with `EC123-1`. If you use a metadata file, list it there under that
+  name. To undo it, move its sweeps back to the cell itself with the same button.
+
+Your files are never moved, copied or changed; the app only remembers the
+choice. Unticked sweeps are ignored when tuning and when detecting.
+
+**3. Tune.** Go to the **Tune** tab and click a cell. The app shows a few
 random sweeps from that cell with the detected events marked in red. Change the
 event type and the three parameters until the marks look right; the plot updates
 as you type. Scroll to zoom and drag to pan.
+
+The drawing under the parameters shows what each one measures on a single
+event, in the same colours as the squares beside their names, and redraws to
+scale as you change them. Detection looks for a stretch of trace (the decay
+window, blue) in which every checked point (green dots, one per sample step) is
+nearer baseline than the one before it. The event's peak (red) is the most
+extreme point in the peak-search stretch (orange) at the start of that window.
 
 | Parameter | What it does |
 | --- | --- |
@@ -111,7 +147,7 @@ and come back the next time you start it. Use **Save as…** under the cell list
 to write the parameters of every cell, from all session folders, to one JSON
 file, and **Load…** to bring a JSON file back in.
 
-**3. Detect & export.** Detection runs on the cells of every open folder. Choose an output folder, optionally a metadata file, and
+**4. Detect & export.** Detection runs on the cells of every open folder. Choose an output folder, optionally a metadata file, and
 click **Run detection**. When it finishes, the table shows each cell's event
 count, frequency, mean amplitude, series resistance (Rs), membrane resistance
 (Rm) and capacitance (Cm). Click **Export CSV files** to write:
@@ -145,7 +181,7 @@ away. Each cell's event type and settings come from the
 `_optimized_parameters.json` saved with the `.pkl`, or else from the parameters
 saved in the app.
 
-**4. Plot the results.** After detection (or after loading results), click **Plot results** to see every
+**5. Plot the results.** After detection (or after loading results), click **Plot results** to see every
 measurement (frequency, amplitude, Rs, Rm and Cm) with one dot per cell and a
 black bar at the mean, conditions side by side. Choose how to split the cells:
 
@@ -189,7 +225,7 @@ pytest
 
 The app lives in `src/mini_detect`: `detection.py` (file loading and the
 detection algorithm), `analysis.py` (batch detection and CSV export) and `gui/`
-(the windows). The notebooks and scripts at the top level of the repository are
+(the windows: one module per tab, plus `schematic.py` for the parameter drawing). The notebooks and scripts at the top level of the repository are
 the original analysis code and are not part of the installed app.
 # mini_detect: Overview
 

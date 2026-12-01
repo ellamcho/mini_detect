@@ -14,12 +14,13 @@ from PySide6.QtWidgets import (
 
 from .. import analysis
 from .. import detection as det
+from .choose import ChoosePanel
 from .run import RunPanel
 from .state import Job, Session
 from .tune import TunePanel
 
 FOLDER_ROLE = Qt.UserRole       # on a session-folder row: the folder's path
-CELL_ROLE = Qt.UserRole + 1     # on a cell row: the cell's path
+CELL_ROLE = Qt.UserRole + 1     # on a cell row: the cell's key
 
 
 class MainWindow(QMainWindow):
@@ -30,7 +31,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.session = Session()
         self._scans = 0          # folder scans still running
-        self._cell_items = {}    # cell path -> its row in the tree
+        self._cell_items = {}    # cell key -> its row in the tree
         self._folder_items = {}  # session folder -> its row in the tree
 
         central = QWidget()
@@ -51,9 +52,11 @@ class MainWindow(QMainWindow):
         row.addWidget(self.name_check)
         self.add_btn = QPushButton("Add folder…")
         self.add_btn.setToolTip(
-            "Add a session folder (one sub-folder of .mat sweeps per cell), or a "
-            "folder that holds several session folders. You can add as many as "
-            "you like, and you can also drag folders onto this window.")
+            "Add a session folder (one sub-folder of .mat sweeps per cell), a "
+            "folder that holds several session folders, or a single cell folder "
+            "(the folder with the .mat files in it). Raw data folders work as they "
+            "are. You can add as many as you like, and you can also drag folders "
+            "onto this window.")
         self.remove_btn = QPushButton("Remove folder")
         self.remove_btn.setToolTip(
             "Take the selected session folder off the list. Nothing is deleted "
@@ -90,10 +93,15 @@ class MainWindow(QMainWindow):
         splitter.addWidget(left)
 
         self.tabs = QTabWidget()
+        self.choose = ChoosePanel(self.session)
         self.tune = TunePanel(self.session)
         self.run = RunPanel(self.session)
-        self.tabs.addTab(self.tune, "1  Tune")
-        self.tabs.addTab(self.run, "2  Detect && export")
+        self.tabs.addTab(self.choose, "1  Choose sweeps")
+        self.tabs.addTab(self.tune, "2  Tune")
+        self.tabs.addTab(self.run, "3  Detect && export")
+        self.tabs.setTabToolTip(
+            0, "Optional. Every sweep in a cell folder is analysed unless you untick "
+               "some here.")
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -110,6 +118,7 @@ class MainWindow(QMainWindow):
         self.session.parameters_changed.connect(self._refresh_tree)
         self.tune.next_cell_requested.connect(self._next_untuned)
         self.tune.status.connect(self._show_status)
+        self.choose.status.connect(self._show_status)
         self.run.status.connect(self._show_status)
         self._fill_tree()
 
@@ -117,6 +126,7 @@ class MainWindow(QMainWindow):
         geometry = settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
+        self.tabs.setCurrentIndex(min(max(settings.value("tab", 0, int), 0), 2))
         folders = self.session.restore()
         if not folders:  # version 0.1 remembered a single data folder here
             last = settings.value("data_folder", "", str)
@@ -136,7 +146,8 @@ class MainWindow(QMainWindow):
     def _choose_folder(self):
         start = QSettings().value("folder_dir", self.session.start_dir, str)
         folder = QFileDialog.getExistingDirectory(
-            self, "Add a session folder, or a folder of session folders", start)
+            self, "Add a session folder, a folder of session folders, or a cell folder",
+            start)
         if folder:
             QSettings().setValue("folder_dir", os.path.dirname(folder))
             self.add_folders([folder])
@@ -146,16 +157,21 @@ class MainWindow(QMainWindow):
         folders = list(folders)
 
         def work(job):
-            found, empty = [], []
+            found, empty, partial = [], [], []
             for folder in folders:
                 try:
                     sessions = det.find_sessions(folder)
+                    if not sessions:  # perhaps the folder with the sweeps themselves
+                        cell = det.scan_cell(folder)
+                        if cell is not None:
+                            sessions = [(cell.folder, [cell])]
+                            partial.append(cell.folder)
                 except OSError:
                     sessions = []
                 found.extend(sessions)
                 if not sessions:
                     empty.append(folder)
-            return found, empty, restoring
+            return found, empty, restoring, partial
 
         self._scans += 1
         self._refresh_summary()
@@ -165,10 +181,11 @@ class MainWindow(QMainWindow):
         job.start()
 
     def _scanned(self, _token, result):
-        found, empty, restoring = result
+        found, empty, restoring, partial = result
         self._scans -= 1
         before = len(self.session.cells)
-        added = self.session.add_sessions(found, missing=empty if restoring else ())
+        added = self.session.add_sessions(found, missing=empty if restoring else (),
+                                          partial=partial)
         self._refresh_summary()
         if restoring:
             self.session.finish_restore()
@@ -184,8 +201,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "No recordings found",
                 "No recordings were found in:\n\n" + "\n".join(empty) + "\n\n"
-                "Add a session folder, which holds one sub-folder of .mat sweeps "
-                "per cell, or a folder that holds several session folders.")
+                "Add a cell folder (the folder with the .mat sweeps in it), a "
+                "session folder, which holds one such folder per cell, or a folder "
+                "that holds several session folders.")
         if not found:
             return
         switched = self.session.match_naming()
@@ -239,7 +257,8 @@ class MainWindow(QMainWindow):
                     "or by dragging folders onto this window.")
         else:
             text = ("No folders open. Add a session folder (one sub-folder of .mat "
-                    "sweeps per cell), or a folder that holds several session folders.")
+                    "sweeps per cell), a folder that holds several session folders, "
+                    "or a single cell folder.")
         self.folder_label.setText(text)
 
     def dragEnterEvent(self, event):
@@ -269,8 +288,8 @@ class MainWindow(QMainWindow):
                     continue
                 item = QTreeWidgetItem(top, [cell.name, str(cell.n_sweeps), ""])
                 item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-                item.setData(0, CELL_ROLE, cell.path)
-                self._cell_items[cell.path] = item
+                item.setData(0, CELL_ROLE, cell.key)
+                self._cell_items[cell.key] = item
         for folder in self.session.missing:
             top = self._add_folder_row(folder)
             top.setText(0, f"{os.path.basename(folder)}  —  not found")
@@ -280,7 +299,10 @@ class MainWindow(QMainWindow):
             top.setForeground(0, self.palette().brush(QPalette.Disabled, QPalette.Text))
         self.tree.expandAll()
 
-        keep = self._cell_items.get(current.path) if current else None
+        keep = None
+        if current:  # the same recording, or else the cell it was set apart from
+            keep = (self._cell_items.get(current.key)
+                    or self._cell_items.get(current._replace(label="").key))
         if keep is not None:
             self.tree.setCurrentItem(keep)
         self.tree.blockSignals(False)
@@ -291,9 +313,9 @@ class MainWindow(QMainWindow):
             if first is None and self.session.cells:
                 first = 0
             if first is None:
-                self.tune.set_cell(None)
+                self._show_cell(None)
             else:
-                self.tree.setCurrentItem(self._cell_items[self.session.cells[first].path])
+                self.tree.setCurrentItem(self._cell_items[self.session.cells[first].key])
         self._row_selected(self.tree.currentItem())
 
     def _add_folder_row(self, folder):
@@ -311,7 +333,7 @@ class MainWindow(QMainWindow):
         for cell in self.session.cells:
             sets = self.session.parameters.get(cell.name, [])
             text = ";  ".join(analysis.describe_param_set(p) for p in sets)
-            item = self._cell_items[cell.path]
+            item = self._cell_items[cell.key]
             item.setText(2, text)
             item.setToolTip(2, text)
             tuned.setdefault(cell.folder, [0, 0])
@@ -338,11 +360,15 @@ class MainWindow(QMainWindow):
     def _row_selected(self, item, _previous=None):
         """A cell row shows that cell; a folder row only arms 'Remove folder'."""
         self.remove_btn.setEnabled(bool(item and item.data(0, FOLDER_ROLE)))
-        path = item.data(0, CELL_ROLE) if item else None
-        if path:
-            cell = next(c for c in self.session.cells if c.path == path)
-            if cell != self.tune.current_cell():
-                self.tune.set_cell(cell)
+        key = item.data(0, CELL_ROLE) if item else None
+        if key:
+            self._show_cell(next(c for c in self.session.cells if c.key == key))
+
+    def _show_cell(self, cell):
+        if cell != self.tune.current_cell():
+            self.tune.set_cell(cell)
+        if cell != self.choose.current_cell():
+            self.choose.set_cell(cell)
 
     def _first_untuned(self, start):
         """Index of the first cell without parameters at or after `start`, wrapping."""
@@ -361,7 +387,7 @@ class MainWindow(QMainWindow):
             self._show_status("Every cell has saved parameters. "
                               "Go to the Detect & export tab when you are ready.")
         else:
-            self.tree.setCurrentItem(self._cell_items[self.session.cells[target].path])
+            self.tree.setCurrentItem(self._cell_items[self.session.cells[target].key])
 
     # ----------------------------------------------------------- parameter files
 
@@ -440,6 +466,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         QSettings().setValue("geometry", self.saveGeometry())
+        QSettings().setValue("tab", self.tabs.currentIndex())
         self.run.remember()
         super().closeEvent(event)
 

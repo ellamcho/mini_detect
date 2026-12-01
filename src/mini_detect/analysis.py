@@ -191,11 +191,15 @@ def detect_cells(cells, parameters, progress=None, cancelled=None, log=print):
     polled between sweeps. Returns a list of CellResult, or None if cancelled.
     """
     jobs = [
-        (cell.name, det.list_sweeps(cell.path),
+        (cell.name, det.cell_sweeps(cell),
          os.path.basename(os.path.normpath(cell.folder)))
         for cell in cells
         if parameters.get(cell.name)
     ]
+    for name, files, _ in jobs:
+        if not files:
+            log(f"{name}: none of its sweeps are chosen, so it is left out")
+    jobs = [job for job in jobs if job[1]]
     total = sum(len(files) for _, files, _ in jobs)
     done = 0
     results = []

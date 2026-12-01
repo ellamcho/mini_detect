@@ -43,6 +43,11 @@ _MODE_LOOKUP = {m.upper(): m for m in MODES}
 
 _RC_PATTERN = re.compile(r"state\.phys\.internal\.pulseString_RCCheck='([^']*)'")
 _RATE_PATTERN = re.compile(r"state\.phys\.settings\.inputRate=([0-9.]+)")
+_EPOCH_PATTERN = re.compile(r"state\.epoch=(\d+)")
+_TIME_PATTERN = re.compile(r"state\.internal\.triggerTimeString='[^']*?(\d+:\d+:\d+)'")
+# What ScanImage calls a sweep: AD0_12.mat. A raw data folder also holds averages
+# (AD0_e1p1avg.mat), notes and running measurements (physCellRs0.mat) as .mat files.
+_SWEEP_NAME = re.compile(r"^AD\d+_\d+\.mat$", re.IGNORECASE)
 
 
 def normalize_mode(mode) -> str:
@@ -60,20 +65,45 @@ def natural_key(text: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
 
 
+def _sweep_names(names) -> list[str]:
+    """The sweep files among a folder's file names: the ones named like AD0_12.mat,
+    or, in a folder that has none of those, every .mat file."""
+    mats = [n for n in names if n.lower().endswith(".mat") and not n.startswith(".")]
+    return [n for n in mats if _SWEEP_NAME.match(n)] or mats
+
+
 def list_sweeps(cell_folder: str) -> list[str]:
-    """All .mat files in a cell folder, in natural order."""
-    names = [
-        n for n in os.listdir(cell_folder)
-        if n.lower().endswith(".mat") and not n.startswith(".")
-    ]
+    """The sweep files in a cell folder, in natural order."""
+    names = _sweep_names(os.listdir(cell_folder))
     return [os.path.join(cell_folder, n) for n in sorted(names, key=natural_key)]
 
 
 class Cell(NamedTuple):
-    name: str      # the cell's folder name; also its key in parameter files
-    path: str
-    n_sweeps: int
+    """One recording to analyse: a cell folder, or some of the sweeps in it."""
+
+    name: str      # what the cell goes by; also its key in parameter files
+    path: str      # the folder that holds its sweeps
+    n_sweeps: int  # how many sweeps will be analysed
     folder: str    # the session folder the cell is in
+    # A folder's sweeps can be divided: some left out, some set apart as a separate
+    # recording that goes by the cell's name plus an underscore and a label.
+    label: str = ""                # of a separate recording; "" for the cell itself
+    skip: frozenset = frozenset()  # file names in the folder that are not this cell's
+    only: tuple | None = None      # a separate recording's file names
+
+    @property
+    def key(self) -> str:
+        """Tells recordings apart even when they share a folder."""
+        return f"{self.path}|{self.label}"
+
+
+def cell_sweeps(cell: Cell) -> list[str]:
+    """The sweep files to analyse for `cell`, in natural order."""
+    files = list_sweeps(cell.path)
+    if cell.only is not None:
+        wanted = set(cell.only)
+        return [f for f in files if os.path.basename(f) in wanted]
+    return [f for f in files if os.path.basename(f) not in cell.skip]
 
 
 def _subfolders(folder: str) -> list[tuple]:
@@ -86,8 +116,7 @@ def _subfolders(folder: str) -> list[tuple]:
 def _count_sweeps(folder: str) -> int:
     try:
         with os.scandir(folder) as entries:
-            return sum(1 for e in entries
-                       if e.name.lower().endswith(".mat") and not e.name.startswith("."))
+            return len(_sweep_names([e.name for e in entries]))
     except OSError:
         return 0
 
@@ -100,6 +129,14 @@ def scan_cells(session_folder: str) -> list[Cell]:
         counts = list(pool.map(_count_sweeps, [path for _, path in folders]))
     return [Cell(name, path, n, session_folder)
             for (name, path), n in zip(folders, counts) if n]
+
+
+def scan_cell(cell_folder: str) -> Cell | None:
+    """`cell_folder` as a cell, if it holds sweeps itself. The folder it is in
+    counts as its session folder."""
+    path = os.path.normpath(os.path.abspath(cell_folder))
+    n = _count_sweeps(path)
+    return Cell(os.path.basename(path), path, n, os.path.dirname(path)) if n else None
 
 
 def list_cells(session_folder: str) -> list[str]:
@@ -126,13 +163,16 @@ def find_sessions(folder: str) -> list[tuple]:
     return found
 
 
-def cell_name(session_folder: str, cell_folder: str, name_with_folder: bool) -> str:
+def cell_name(session_folder: str, cell_folder: str, name_with_folder: bool,
+              label: str = "") -> str:
     """The name a cell goes by: its own folder name, or, with `name_with_folder`,
-    the session folder's name joined to it (folder 1 inside EC123 is EC123-1)."""
+    the session folder's name joined to it (folder 1 inside EC123 is EC123-1).
+    A separate recording made from some of the folder's sweeps has its label
+    added after an underscore (EC123-1_picro)."""
     own = os.path.basename(os.path.normpath(cell_folder))
-    if not name_with_folder:
-        return own
-    return f"{os.path.basename(os.path.normpath(session_folder))}-{own}"
+    if name_with_folder:
+        own = f"{os.path.basename(os.path.normpath(session_folder))}-{own}"
+    return f"{own}_{label}" if label else own
 
 
 def merge_sessions(sessions, name_with_folder: bool = False) -> tuple:
@@ -146,7 +186,7 @@ def merge_sessions(sessions, name_with_folder: bool = False) -> tuple:
     cells, seen, skipped = [], set(), {}
     for folder, session_cells in sessions:
         for cell in session_cells:
-            name = cell_name(folder, cell.path, name_with_folder)
+            name = cell_name(folder, cell.path, name_with_folder, cell.label)
             if name in seen:
                 skipped.setdefault(folder, []).append(name)
             else:
@@ -243,6 +283,24 @@ class Sweep:
     @property
     def duration_s(self) -> float:
         return len(self.raw) / self.fs
+
+
+def sweep_details(path: str) -> dict:
+    """What helps to decide whether a sweep belongs in the analysis: when it was
+    recorded, its epoch, its length (s), series resistance (MOhm) and holding
+    current (pA). Values that cannot be worked out are None."""
+    raw, header = read_mat(path)
+    fs = sampling_rate(header)
+    time = _TIME_PATTERN.search(header)
+    epoch = _EPOCH_PATTERN.search(header)
+    rs = compute_rs_rm_cm(raw, header, fs)[0]
+    return {
+        "time": time.group(1) if time else None,
+        "epoch": int(epoch.group(1)) if epoch else None,
+        "length_s": len(raw) / fs,
+        "rs": None if np.isnan(rs) else float(rs),
+        "holding": float(np.median(raw)) if len(raw) else None,
+    }
 
 
 def sampling_rate(header: str) -> float:

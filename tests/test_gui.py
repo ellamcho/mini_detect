@@ -17,9 +17,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEventLoop, QMimeData, QPointF, QSettings, Qt, QUrl  # noqa: E402
 from PySide6.QtGui import QDropEvent  # noqa: E402
-from PySide6.QtWidgets import QWidget  # noqa: E402
+from PySide6.QtWidgets import QTableWidgetSelectionRange, QWidget  # noqa: E402
 
 from mini_detect import analysis  # noqa: E402
+from mini_detect import detection as det  # noqa: E402
+from mini_detect.gui import choose as choose_module  # noqa: E402
+from mini_detect.gui import schematic  # noqa: E402
 from mini_detect.gui import app as app_module  # noqa: E402
 from mini_detect.gui import run as run_module  # noqa: E402
 from mini_detect.gui import state  # noqa: E402
@@ -76,8 +79,16 @@ def test_whole_workflow(app, data_folder, tmp_path):
     # Cells are named after the session folder and their own folder.
     assert [c.name for c in window.session.cells] == [cell_a, cell_b]
 
+    # The first tab lists the cell's sweeps, all ticked; choosing is optional.
+    choose = window.choose
+    assert window.tabs.currentWidget() is choose
+    wait_for(app, lambda: choose.table.rowCount() == 2)
+    assert choose.table.item(0, 0).checkState() == Qt.Checked
+
     # Tune: sweeps are drawn and events are marked.
     tune = window.tune
+    assert not tune._shown  # nothing is read for a tab that is not being looked at
+    window.tabs.setCurrentWidget(tune)
     wait_for(app, lambda: len(tune._shown) == 2)
     assert tune.current_cell().name == cell_a
     assert sum(len(scatter.getData()[0]) for _, scatter in tune._plots) >= 15
@@ -88,6 +99,8 @@ def test_whole_workflow(app, data_folder, tmp_path):
     tune._preset_chosen(5)
     wait_for(app, lambda: tune.stats.text() != before)
     assert tune.current_set()["window_size"] == 300
+    assert (tune.schematic._window, tune.schematic._step, tune.schematic._search) == (
+        300, 50, 70)  # the drawing of the parameters follows them
     tune.preset.setCurrentIndex(1)
     tune._preset_chosen(1)
     wait_for(app, lambda: tune.current_set()["window_size"] == 60)
@@ -176,6 +189,7 @@ def test_several_session_folders(app, session_folders, tmp_path):
 
     # Tune every cell across both folders, then save them to one file.
     tune = window.tune
+    window.tabs.setCurrentWidget(tune)
     for name in names():
         wait_for(app, lambda: tune.current_cell() is not None
                  and tune.current_cell().name == name and len(tune._shown) == 1)
@@ -266,6 +280,133 @@ def test_saved_state_from_before_folder_names(app, session_folders):
     assert not window.name_check.isChecked()
     assert sorted(window.session.parameters) == ["cellC", "cellD"]
     window.close()
+
+
+def test_choose_sweeps_from_raw_data(app, raw_folder, monkeypatch):
+    """Raw data folders are used as they are: add a cell folder, tick the sweeps
+    to analyse, and set some apart as a second recording of the cell."""
+    files = lambda cell: [os.path.basename(f) for f in det.cell_sweeps(cell)]  # noqa: E731
+    names = lambda: [c.name for c in window.session.cells]  # noqa: E731
+    window = MainWindow()
+    window.show()
+
+    # One cell folder on its own. Only its sweeps count, not the other .mat files.
+    window.add_folders([str(raw_folder / "1")])
+    wait_for(app, lambda: len(window.session.cells) == 1)
+    assert names() == ["20260101-1"] and window.session.cells[0].n_sweeps == 6
+    choose = window.choose
+    path = os.path.normpath(str(raw_folder / "1"))
+    wait_for(app, lambda: choose.table.rowCount() == 6 and path in choose._details
+             and choose._job is None)
+    table = choose.table
+    assert [table.item(row, 0).text() for row in range(6)] == [
+        f"AD0_{n}.mat" for n in range(1, 7)]
+    assert table.item(0, 1).text() == "20260101-1"
+    assert table.item(0, 4).text() == "3.0" and float(table.item(0, 5).text()) > 0
+    wait_for(app, lambda: choose.plot.plotItem.titleLabel.text == "AD0_1.mat")
+    snapshot(app, window, "choose")
+
+    # Clicking a heading sorts by that column, by value: the lowest holding
+    # current first, then back to the order the sweeps were recorded in.
+    choose._sort(6)
+    holding = [float(table.item(row, 6).text()) for row in range(6)]
+    assert holding == sorted(holding)
+    choose._sort(0)
+    assert [table.item(row, 0).text() for row in range(6)] == [
+        f"AD0_{n}.mat" for n in range(1, 7)]
+
+    # Untick one sweep, then set the last two apart as a recording with a drug on.
+    table.item(2, 0).setCheckState(Qt.Unchecked)
+    assert window.session.cells[0].n_sweeps == 5
+    assert table.item(2, 1).text() == "not used"
+    table.clearSelection()
+    table.setCurrentCell(4, 0)
+    table.setRangeSelected(QTableWidgetSelectionRange(4, 0, 5, 0), True)
+    assert choose.highlighted() == ["AD0_5.mat", "AD0_6.mat"]
+    monkeypatch.setattr(choose_module.QInputDialog, "getText",
+                        staticmethod(lambda *args, **kwargs: ("with picro", True)))
+    choose._move_to_new()
+    assert names() == ["20260101-1", "20260101-1_with_picro"]
+    assert [c.n_sweeps for c in window.session.cells] == [3, 2]
+    assert files(window.session.cells[0]) == ["AD0_1.mat", "AD0_2.mat", "AD0_4.mat"]
+    assert files(window.session.cells[1]) == ["AD0_5.mat", "AD0_6.mat"]
+    assert table.item(5, 1).text() == "20260101-1_with_picro"
+    assert "2 in 20260101-1_with_picro" in choose.header.text()
+    assert window.tree.topLevelItem(0).childCount() == 2
+    assert choose.current_cell().name == "20260101-1"  # the list stays where it was
+    snapshot(app, window, "choose_split")
+
+    # Tuning draws only from a recording's own sweeps; each gets its parameters.
+    tune = window.tune
+    window.tabs.setCurrentWidget(tune)
+    wait_for(app, lambda: len(tune._shown) == 3)
+    assert [s.name for s in tune._shown] == ["AD0_1.mat", "AD0_2.mat", "AD0_4.mat"]
+    tune.save_next.click()
+    wait_for(app, lambda: tune.current_cell().name == "20260101-1_with_picro"
+             and len(tune._shown) == 2)
+    assert [s.name for s in tune._shown] == ["AD0_5.mat", "AD0_6.mat"]
+    tune.save_next.click()
+    assert window.session.n_tuned() == 2
+
+    # Detection covers the ticked sweeps, as two recordings.
+    run = window.run
+    run.run.click()
+    wait_for(app, lambda: run.results is not None and run._job is None)
+    assert [(r.cell, [os.path.basename(s.path) for s in r.sweeps]) for r in run.results] == [
+        ("20260101-1", ["AD0_1.mat", "AD0_2.mat", "AD0_4.mat"]),
+        ("20260101-1_with_picro", ["AD0_5.mat", "AD0_6.mat"])]
+
+    # A second cell folder from the same day joins the first. The day's third
+    # cell was not asked for, and stays out when the app is started again.
+    window.add_folders([str(raw_folder / "2")])
+    wait_for(app, lambda: len(window.session.cells) == 3)
+    assert names() == ["20260101-1", "20260101-1_with_picro", "20260101-2"]
+    assert window.tree.topLevelItemCount() == 1
+    window.close()
+    window = MainWindow()
+    window.show()
+    wait_for(app, lambda: len(window.session.cells) == 3)
+    assert names() == ["20260101-1", "20260101-1_with_picro", "20260101-2"]
+    assert [c.n_sweeps for c in window.session.cells] == [3, 2, 2]
+    assert window.session.n_tuned() == 2
+
+    # Giving the sweeps back to the cell itself removes the separate recording.
+    choose = window.choose
+    assert window.tabs.currentWidget() is window.tune  # the tab last used
+    window.tabs.setCurrentWidget(choose)
+    window.tree.setCurrentItem(window._cell_items[window.session.cells[1].key])
+    wait_for(app, lambda: choose.table.rowCount() == 6)  # the whole folder, as before
+    choose.table.setRangeSelected(QTableWidgetSelectionRange(4, 0, 5, 0), True)
+    choose.move_highlighted("")
+    assert names() == ["20260101-1", "20260101-2"]
+    assert window.session.cells[0].n_sweeps == 5
+    choose.tick_all.click()
+    assert window.session.cells[0].n_sweeps == 6 and not window.session.choices
+
+    # Adding the whole day brings in every cell.
+    window.add_folders([str(raw_folder)])
+    wait_for(app, lambda: len(window.session.cells) == 3)
+    assert names() == ["20260101-1", "20260101-2", "20260101-3"]
+    window.close()
+
+
+def test_parameter_schematic(app):
+    """The drawing of the parameters follows the rule it illustrates."""
+    widget = schematic.ParameterSchematic()
+    widget.resize(300, 220)
+    assert schematic.checks(60, 15) == [0, 15, 30, 45]
+    for window_size, step, search in [(60, 15, 5), (100, 25, 15), (130, 35, 20),
+                                      (200, 50, 50), (300, 50, 70), (60, 2, 5)]:
+        for inward in (True, False):
+            widget.set_values(window_size, step, search, inward)
+            g = widget._layout()
+            assert len(g["dots"]) == len(schematic.checks(window_size, step))
+            # Every checked point is nearer baseline than the one before it, and the
+            # peak lies inside the stretch that is searched for it.
+            distances = [abs(g["y_at"](x) - g["baseline"]) for x in g["dots"]]
+            assert all(a > b for a, b in zip(distances, distances[1:]))
+            assert g["x0"] <= g["peak_x"] <= g["search_end"]
+            assert not widget.grab().isNull()
 
 
 def test_files_from_an_older_version_load(app, session_folders, tmp_path, monkeypatch):
