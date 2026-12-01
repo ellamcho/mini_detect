@@ -231,3 +231,45 @@ def test_results_pkl_without_a_results_file(session_folders, tmp_path):
         other.write_bytes(pickle.dumps(content))
         with pytest.raises(ValueError, match="does not hold"):
             analysis.load_legacy_results(str(other))
+
+
+def test_raw_data_folder(raw_folder):
+    """In a raw data folder only the sweeps count, and a cell can be made of some
+    of them."""
+    cells = det.scan_cells(str(raw_folder))
+    assert [(c.name, c.n_sweeps) for c in cells] == [("1", 6), ("2", 2), ("3", 1)]
+    names = lambda files: [os.path.basename(f) for f in files]  # noqa: E731
+    assert names(det.list_sweeps(cells[0].path)) == [f"AD0_{n}.mat" for n in range(1, 7)]
+
+    # The folder with the sweeps in it can be given directly.
+    alone = det.scan_cell(str(raw_folder / "2"))
+    assert (alone.name, alone.n_sweeps, alone.folder) == ("2", 2, str(raw_folder))
+    assert det.scan_cell(str(raw_folder)) is None and det.find_sessions(alone.path) == []
+
+    # A folder of .mat files with other names is still read whole.
+    os.rename(raw_folder / "3" / "AD0_9.mat", raw_folder / "3" / "sweep.mat")
+    assert sorted(names(det.list_sweeps(str(raw_folder / "3")))) == [
+        "AD0_e1p1avg.mat", "autonotes.mat", "physCellRs0.mat", "sweep.mat"]
+
+    base = cells[0]._replace(skip=frozenset({"AD0_3.mat", "AD0_5.mat", "AD0_6.mat"}))
+    apart = cells[0]._replace(label="picro", only=("AD0_5.mat", "AD0_6.mat"))
+    assert names(det.cell_sweeps(base)) == ["AD0_1.mat", "AD0_2.mat", "AD0_4.mat"]
+    assert names(det.cell_sweeps(apart)) == ["AD0_5.mat", "AD0_6.mat"]
+    assert base.key != apart.key
+    merged, _ = det.merge_sessions([(str(raw_folder), [base, apart])], True)
+    assert [c.name for c in merged] == ["20260101-1", "20260101-1_picro"]
+
+    one_set = [analysis.make_param_set(60, 15, 5, "EPSC")]
+    log = []
+    results = analysis.detect_cells(
+        merged + [cells[1]._replace(name="none", skip=frozenset({"AD0_7.mat", "AD0_8.mat"}))],
+        {"20260101-1": one_set, "20260101-1_picro": one_set, "none": one_set},
+        log=log.append)
+    assert [(r.cell, names(s.path for s in r.sweeps)) for r in results] == [
+        ("20260101-1", ["AD0_1.mat", "AD0_2.mat", "AD0_4.mat"]),
+        ("20260101-1_picro", ["AD0_5.mat", "AD0_6.mat"])]
+    assert any(line.startswith("none:") for line in log)
+
+    details = det.sweep_details(str(raw_folder / "1" / "AD0_1.mat"))
+    assert details["length_s"] == pytest.approx(3.0) and details["rs"] > 0
+    assert details["holding"] == pytest.approx(0, abs=1) and details["epoch"] is None

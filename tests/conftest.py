@@ -42,6 +42,21 @@ def data_folder(tmp_path):
 
 
 @pytest.fixture
+def raw_folder(tmp_path):
+    """A day of raw data as ScanImage leaves it: one folder per cell, holding the
+    sweeps along with averages, notes and running measurements, also .mat files."""
+    day = tmp_path / "Raw Data" / "20260101"
+    for cell, numbers in (("1", range(1, 7)), ("2", (7, 8)), ("3", (9,))):
+        (day / cell).mkdir(parents=True)
+        for n in numbers:
+            write_sweep(day / cell / f"AD0_{n}.mat", synthetic_trace(n, n=30000))
+        write_sweep(day / cell / "AD0_e1p1avg.mat", synthetic_trace(50, n=30000))
+        sio.savemat(str(day / cell / "autonotes.mat"), {"notes": np.array(["break in"])})
+        sio.savemat(str(day / cell / "physCellRs0.mat"), {"physCellRs0": np.zeros(5)})
+    return day
+
+
+@pytest.fixture
 def session_folders(tmp_path):
     """Two session folders side by side. Both have a cell called cellC."""
     parent = tmp_path / "experiment"

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from .. import analysis
 from .. import detection as det
+from .schematic import SEARCH_COLOR, STEP_COLOR, WINDOW_COLOR, ParameterSchematic
 from .state import Job
 
 PRESETS = [(60, 15, 5), (100, 25, 15), (130, 35, 20), (200, 50, 50), (300, 50, 70)]
@@ -25,8 +26,18 @@ MODE_LABELS = [
     ("IPSC, high Cl⁻  (inward events)", "IPSC_high_Cl"),
 ]
 PEAK_COLOR = "#e03131"
-NO_CELL = "Add a session folder, then pick a cell."
+NO_CELL = "Add a folder, then pick a cell."
 CACHE_SIZE = 40
+
+
+def _source(cell):
+    """What a cell's sweeps are drawn from: its folder and its choice of sweeps."""
+    return cell.path, cell.label, cell.skip, cell.only
+
+
+def _swatch(color, text):
+    """A form label with a square in the colour the schematic draws it in."""
+    return f'<span style="color:{color}">\u25a0</span> {text}'
 
 
 class TunePanel(QWidget):
@@ -37,8 +48,9 @@ class TunePanel(QWidget):
         super().__init__(parent)
         self.session = session
         self._cell = None           # the detection.Cell on screen
-        self._all_files = {}        # cell path -> every sweep file
-        self._samples = {}          # cell path -> the sweeps currently shown
+        self._all_files = {}        # cell source -> every sweep file of the cell
+        self._samples = {}          # cell source -> the sweeps currently shown
+        self._waiting = False       # a cell was set while the tab was hidden
         self._cache = OrderedDict() # file path -> loaded Sweep
         self._shown = []            # Sweeps on screen
         self._plots = []            # (plot, scatter) per shown sweep
@@ -90,14 +102,16 @@ class TunePanel(QWidget):
         self.window_size = self._spin(2, 5000, 60,
             "Length of the stretch after an event that must decay steadily back "
             "toward baseline. Longer windows are stricter and suit slower events.")
-        form.addRow("Decay window", self.window_size)
+        form.addRow(_swatch(WINDOW_COLOR, "Decay window"), self.window_size)
         self.sample_step = self._spin(1, 1000, 15,
             "Within the decay window the trace is checked every this many samples. "
             "Smaller steps are stricter, larger steps tolerate more noise.")
-        form.addRow("Sample step", self.sample_step)
+        form.addRow(_swatch(STEP_COLOR, "Sample step"), self.sample_step)
         self.interval = self._spin(1, 1000, 5,
             "How far from the start of the decay window to look for the event's peak.")
-        form.addRow("Peak search", self.interval)
+        form.addRow(_swatch(SEARCH_COLOR, "Peak search"), self.interval)
+        self.schematic = ParameterSchematic()
+        form.addRow(self.schematic)
         side.addWidget(box)
 
         box = QGroupBox("Sweeps shown")
@@ -182,6 +196,7 @@ class TunePanel(QWidget):
     def _params_edited(self):
         current = (self.window_size.value(), self.sample_step.value(), self.interval.value())
         self.preset.setCurrentIndex(PRESETS.index(current) + 1 if current in PRESETS else 0)
+        self.schematic.set_values(*current, det.is_inward(self.mode.currentData()))
         self._timer.start()
 
     def _preset_chosen(self, index):
@@ -209,11 +224,24 @@ class TunePanel(QWidget):
         sets = self.session.parameters.get(cell[0])
         if sets:
             self._apply_set(sets[0])
-        self._load()
+        if self.isVisible():
+            self._load()
+        else:  # read its sweeps when the tab is next looked at, not before
+            self._waiting = True
+            self._token += 1
+            self._clear_plots()
+            self.header.setText(f"<b>{cell.name}</b>")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._waiting and self._cell is not None:
+            self._load()
 
     def _load(self):
         """Make sure the sample sweeps for the current cell are loaded, then draw."""
-        name, path = self._cell.name, self._cell.path
+        self._waiting = False
+        cell = self._cell
+        name, path = cell.name, _source(cell)
         files = self._samples.get(path)
         if files is not None and all(f in self._cache for f in files):
             self._draw()
@@ -225,7 +253,7 @@ class TunePanel(QWidget):
         cached = set(self._cache)
 
         def work(job):
-            all_files = known if known is not None else det.list_sweeps(path)
+            all_files = known if known is not None else det.cell_sweeps(cell)
             chosen = files if files is not None else _sample(all_files, n)
             loaded = {}
             for f in chosen:
@@ -251,7 +279,7 @@ class TunePanel(QWidget):
             self._cache.move_to_end(f)
         while len(self._cache) > CACHE_SIZE:
             self._cache.popitem(last=False)
-        if token == self._token and self._cell and self._cell[1] == path:
+        if token == self._token and self._cell and _source(self._cell) == path:
             self._draw()
 
     def _load_failed(self, token, text):
@@ -262,7 +290,7 @@ class TunePanel(QWidget):
     def _n_sweeps_changed(self, n):
         if not self._cell:
             return
-        path = self._cell[1]
+        path = _source(self._cell)
         files = self._samples.get(path)
         all_files = self._all_files.get(path)
         if files is None or all_files is None:
@@ -277,7 +305,7 @@ class TunePanel(QWidget):
     def _shuffle(self):
         if not self._cell:
             return
-        path = self._cell[1]
+        path = _source(self._cell)
         all_files = self._all_files.get(path)
         if all_files is None:
             return
@@ -296,7 +324,7 @@ class TunePanel(QWidget):
         self._shown = []
 
     def _draw(self):
-        name, path, n_total = self._cell.name, self._cell.path, self._cell.n_sweeps
+        name, path, n_total = self._cell.name, _source(self._cell), self._cell.n_sweeps
         session = os.path.basename(self._cell.folder)
         self._clear_plots()
         files = self._samples.get(path, [])
